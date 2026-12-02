@@ -1,10 +1,13 @@
 #include <Arduino.h>
+#include <Preferences.h>
+#include <esp_random.h>
 #include <esp_sleep.h>
 #include "driver/gpio.h" // gpio_hold_en / gpio_deep_sleep_hold_en
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <time.h>
 #include "secrets.h"
+#include "supabase_ca.h"
 
 // ─── Configuración ────────────────────────────────────────────────────────────
 
@@ -12,10 +15,17 @@
 #define RELAY_PIN 3
 #define DEBUG_MODE false
 
+#ifndef DEVICE_ID
+#define DEVICE_ID "riego-c3-01"
+#endif
+#ifndef FIRMWARE_VERSION
+#define FIRMWARE_VERSION "1.1.0"
+#endif
+
 // Calibración basada en mediciones reales
 const int VAL_AIR_DRY = 2300;     // Tierra seca (0%)
 const int VAL_WATER_WET = 1200;   // Tierra muy regada (100%)
-const int DRY_THRESHOLD_PCT = 50; // Umbral de riego al 50% de humedad
+const int DRY_THRESHOLD_PCT = 55; // Umbral de riego al 55% de humedad
 
 const int NUM_SAMPLES = 5;
 const int WATERING_TIME_MS = 5000;
@@ -23,6 +33,17 @@ const int MEASURE_INTERVAL = 300;  // segundos entre mediciones
 const int FILTER_WAIT = 300;       // segundos de espera tras regar
 const int BATCH_SIZE = 4;          // lecturas antes de enviar
 const int WIFI_TIMEOUT_MS = 15000; // tiempo máximo esperando WiFi
+
+// Plausibilidad del sensor: un ADC pegado a 0 o a 4095, o con demasiado ruido
+// entre muestras, no es una medición confiable. En ese caso no se riega.
+const int ADC_RAW_MIN_VALID = 50;
+const int ADC_RAW_MAX_VALID = 4045;
+const int ADC_MAX_NOISE = 250;
+
+// Seguridad del riego: si el suelo sigue seco después de varios riegos, algo
+// está mal (sensor, bomba, manguera). Bloqueamos el riego 24 h y registramos falla.
+const int MAX_CONSECUTIVE_WATERINGS = 6;
+const uint32_t FAULT_COOLDOWN_S = 24UL * 3600UL;
 
 const char *NTP_SERVER = "pool.ntp.org";
 const unsigned long NTP_TIMEOUT_MS = 5000; // espera máxima de sincronización NTP
@@ -33,23 +54,131 @@ const unsigned long NTP_TIMEOUT_MS = 5000; // espera máxima de sincronización 
 // queda corrida 1 o 2 horas sin que nadie se entere.
 const time_t TIME_VALID_EPOCH = 1700000000UL; // 2023-11-14: umbral de "hora real"
 
+// Estado persistente en NVS: sobrevive a un corte de energía, no solo a deep sleep.
+const uint32_t STATE_MAGIC = 0x52494547UL; // "RIEG"
+const uint16_t STATE_VERSION = 1;
+
+// Marca la memoria RTC como válida para este firmware. Sin esto, tras flashear una
+// versión con otro layout de struct, `initialized` podría venir de la versión
+// anterior y usarse memoria RTC con offsets equivocados.
+const uint32_t RTC_MAGIC = 0x52494547UL; // "RIEG"
+
 // ─── Buffer en RTC memory (sobrevive deep sleep) ──────────────────────────────
 
 struct Reading
 {
   int humidity;
   bool watered;
-  uint32_t offset_s; // segundos acumulados desde el primer arranque
+  bool fault;
+  uint32_t offset_s; // segundos acumulados de operación desde el primer arranque
+  uint32_t boot_id;  // identifica esta instalación para la clave idempotente
+};
+
+struct PersistentState
+{
+  uint32_t magic;
+  uint16_t version;
+  uint16_t bufferCount;
+  uint32_t totalSeconds;
+  uint32_t bootId;
+  uint32_t droppedSinceSend;
+  int32_t lastValidHumidity;
+  int32_t consecutiveWaterings;
+  uint32_t faultUntilOffset;
+  Reading buffer[BATCH_SIZE];
 };
 
 RTC_DATA_ATTR Reading buffer[BATCH_SIZE];
 RTC_DATA_ATTR int bufferCount = 0;
 RTC_DATA_ATTR uint32_t totalSeconds = 0;
 RTC_DATA_ATTR bool initialized = false;
+RTC_DATA_ATTR uint32_t rtcMagic = 0;
+RTC_DATA_ATTR uint32_t bootId = 0;
+RTC_DATA_ATTR uint32_t droppedSinceSend = 0;
+RTC_DATA_ATTR int lastValidHumidity = 50;
+RTC_DATA_ATTR int consecutiveWaterings = 0;
+RTC_DATA_ATTR uint32_t faultUntilOffset = 0;
+
+Preferences prefs;
+bool prefsReady = false;
+
+// ─── Persistencia en NVS ──────────────────────────────────────────────────────
+
+bool initStorage()
+{
+  prefsReady = prefs.begin("riego", false);
+  if (!prefsReady)
+  {
+    Serial.println("NVS no disponible — el buffer no sobrevivirá a un corte de energía");
+  }
+  return prefsReady;
+}
+
+bool loadState()
+{
+  if (!prefsReady)
+    return false;
+
+  PersistentState state;
+  if (prefs.getBytesLength("state") != sizeof(state))
+    return false;
+  if (prefs.getBytes("state", &state, sizeof(state)) != sizeof(state))
+    return false;
+  if (state.magic != STATE_MAGIC || state.version != STATE_VERSION)
+    return false;
+  if (state.bufferCount > BATCH_SIZE)
+    return false;
+
+  // Validar el lote restaurado antes de confiar en él.
+  for (uint16_t i = 0; i < state.bufferCount; i++)
+  {
+    if (state.buffer[i].humidity < 0 || state.buffer[i].humidity > 100)
+      return false;
+    if (i > 0 && state.buffer[i].offset_s < state.buffer[i - 1].offset_s)
+      return false;
+  }
+
+  memcpy(buffer, state.buffer, sizeof(buffer));
+  bufferCount = state.bufferCount;
+  totalSeconds = state.totalSeconds;
+  bootId = state.bootId;
+  droppedSinceSend = state.droppedSinceSend;
+  lastValidHumidity = constrain((int)state.lastValidHumidity, 0, 100);
+  consecutiveWaterings = max(0, (int)state.consecutiveWaterings);
+  faultUntilOffset = state.faultUntilOffset;
+  return true;
+}
+
+void saveState()
+{
+  if (!prefsReady)
+    return;
+
+  PersistentState state;
+  memset(&state, 0, sizeof(state));
+  state.magic = STATE_MAGIC;
+  state.version = STATE_VERSION;
+  state.bufferCount = (uint16_t)bufferCount;
+  state.totalSeconds = totalSeconds;
+  state.bootId = bootId;
+  state.droppedSinceSend = droppedSinceSend;
+  state.lastValidHumidity = lastValidHumidity;
+  state.consecutiveWaterings = consecutiveWaterings;
+  state.faultUntilOffset = faultUntilOffset;
+  memcpy(state.buffer, buffer, sizeof(buffer));
+  prefs.putBytes("state", &state, sizeof(state));
+}
 
 // ─── Sensor ───────────────────────────────────────────────────────────────────
 
-int getPercentageHumidity()
+struct SensorSample
+{
+  bool valid;
+  int raw;
+  int humidity;
+};
+
+SensorSample readSoilMoisture()
 {
   for (int i = 0; i < 5; i++)
   {
@@ -58,19 +187,30 @@ int getPercentageHumidity()
   }
 
   long sum = 0;
+  int rawMin = 4095;
+  int rawMax = 0;
   for (int i = 0; i < NUM_SAMPLES; i++)
   {
-    sum += analogRead(SENSOR_PIN);
+    int raw = analogRead(SENSOR_PIN);
+    sum += raw;
+    if (raw < rawMin)
+      rawMin = raw;
+    if (raw > rawMax)
+      rawMax = raw;
     delay(20);
   }
-  int raw = sum / NUM_SAMPLES;
+
+  int raw = (int)(sum / NUM_SAMPLES);
+  int spread = rawMax - rawMin;
+  bool valid = raw > ADC_RAW_MIN_VALID && raw < ADC_RAW_MAX_VALID && spread <= ADC_MAX_NOISE;
 
   // Mapeo corregido: 2300 es seco (0%) y 1200 es mojado (100%)
   int pct = map(raw, VAL_AIR_DRY, VAL_WATER_WET, 0, 100);
   pct = constrain(pct, 0, 100);
 
-  Serial.printf("Raw: %d | Humedad: %d%%\n", raw, pct);
-  return pct;
+  Serial.printf("Raw: %d (rango %d) | Humedad: %d%% | %s\n",
+                raw, spread, pct, valid ? "ok" : "FALLA");
+  return {valid, raw, pct};
 }
 
 // ─── Sleep ────────────────────────────────────────────────────────────────────
@@ -89,6 +229,8 @@ void holdRelayOff()
 
 void sleepSeconds(int seconds)
 {
+  saveState(); // el estado ya incluye la lectura y los contadores actualizados
+
   if (DEBUG_MODE)
   {
     delay((uint64_t)seconds * 1000);
@@ -135,8 +277,18 @@ String toISOUTC(time_t t)
   return String(buf);
 }
 
+// Clave estable por lectura: dos reintentos del mismo lote no duplican filas.
+void buildReadingKey(const Reading &r, char *out, size_t len)
+{
+  snprintf(out, len, "%s:%08lx:%lu", DEVICE_ID,
+           (unsigned long)r.boot_id, (unsigned long)r.offset_s);
+}
+
 void sendBatch()
 {
+  if (bufferCount <= 0)
+    return;
+
   Serial.printf("Enviando batch de %d lecturas...\n", bufferCount);
 
   if (!connectWifi())
@@ -155,19 +307,22 @@ void sendBatch()
     delay(100);
     now = time(nullptr);
   }
-  bool hasTime = (now >= TIME_VALID_EPOCH);
 
-  if (hasTime)
+  if (now < TIME_VALID_EPOCH)
   {
-    Serial.printf("Hora NTP (UTC): %s\n", toISOUTC(now).c_str());
-  }
-  else
-  {
-    Serial.println("NTP no disponible — se omitirá recorded_at");
+    // Sin hora válida, mbedTLS no puede validar la vigencia del certificado.
+    // Se conserva el lote y se reintenta en el próximo ciclo; nunca se cae a
+    // una conexión sin verificación.
+    Serial.println("NTP no disponible — no se envía para conservar la validación TLS");
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    return;
   }
 
-  // Calcular el tiempo real de cada lectura usando offset_s relativo
-  // La última lectura del buffer es la más reciente (acaba de medirse)
+  Serial.printf("Hora NTP (UTC): %s\n", toISOUTC(now).c_str());
+
+  // Calcular el tiempo real de cada lectura usando offset_s relativo.
+  // La última lectura del buffer es la más reciente (acaba de medirse).
   uint32_t lastOffset = buffer[bufferCount - 1].offset_s;
 
   // Construir JSON array
@@ -176,25 +331,38 @@ void sendBatch()
   {
     // Tiempo de esta lectura = ahora - (offset de la última - offset de esta)
     time_t readingTime = now - (lastOffset - buffer[i].offset_s);
+    char key[48];
+    buildReadingKey(buffer[i], key, sizeof(key));
 
     if (i > 0)
       body += ",";
-    body += "{\"humidity\":" + String(buffer[i].humidity) + ",\"watered\":" + (buffer[i].watered ? "true" : "false");
-    // recorded_at solo si hay hora válida: un string vacío NO significa "usá el
-    // default", PostgREST lo rechaza con "invalid input syntax for type timestamp
-    // with time zone" y se pierde el lote completo. Sin hora, omitimos la clave.
-    if (hasTime)
-      body += ",\"recorded_at\":\"" + toISOUTC(readingTime) + "\"";
+    body += "{\"humidity\":" + String(buffer[i].humidity);
+    body += ",\"watered\":" + String(buffer[i].watered ? "true" : "false");
+    body += ",\"fault\":" + String(buffer[i].fault ? "true" : "false");
+    body += ",\"reading_key\":\"" + String(key) + "\"";
+    body += ",\"device_id\":\"" + String(DEVICE_ID) + "\"";
+    body += ",\"firmware\":\"" + String(FIRMWARE_VERSION) + "\"";
+    body += ",\"dry_threshold\":" + String(DRY_THRESHOLD_PCT);
+    if (i == 0 && droppedSinceSend > 0)
+      body += ",\"dropped\":" + String((unsigned long)droppedSinceSend);
+    body += ",\"recorded_at\":\"" + toISOUTC(readingTime) + "\"";
     body += "}";
   }
   body += "]";
 
   HTTPClient http;
-  http.begin(SUPABASE_URL);
+  if (!http.begin(SUPABASE_URL, SUPABASE_CA_CERT))
+  {
+    Serial.println("No se pudo inicializar HTTPS con la CA — se reintentará");
+    http.end();
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    return;
+  }
   http.addHeader("Content-Type", "application/json");
   http.addHeader("apikey", SUPABASE_KEY);
   http.addHeader("Authorization", String("Bearer ") + SUPABASE_KEY);
-  http.addHeader("Prefer", "return=minimal"); // no devolver las filas insertadas
+  http.addHeader("Prefer", "return=minimal,resolution=ignore-duplicates");
   http.setTimeout(8000);
 
   int code = http.POST(body);
@@ -205,6 +373,7 @@ void sendBatch()
   {
     Serial.printf("Batch enviado: %d\n", code);
     bufferCount = 0; // limpiar buffer solo si el envío fue exitoso
+    droppedSinceSend = 0;
   }
   else if (code > 0)
   {
@@ -238,20 +407,95 @@ void setup()
   analogSetAttenuation(ADC_11db);
   btStop();
 
-  if (!initialized)
+  initStorage();
+
+  // Si la marca RTC no coincide, la memoria no es de este firmware (primer
+  // arranque tras flashear o memoria corrupta): no confiar en ella.
+  // Incrementar RTC_MAGIC si cambia el layout de los structs.
+  if (rtcMagic != RTC_MAGIC)
   {
-    Serial.println("Primera ejecución — inicializando buffer");
-    bufferCount = 0;
-    totalSeconds = 0;
+    initialized = false;
+    rtcMagic = RTC_MAGIC;
+  }
+
+  const bool restoring = !initialized;
+  if (restoring)
+  {
+    if (loadState())
+    {
+      Serial.println("Estado restaurado desde NVS");
+    }
+    else
+    {
+      Serial.println("Primera ejecución — inicializando estado");
+      memset(buffer, 0, sizeof(buffer));
+      bufferCount = 0;
+      totalSeconds = 0;
+      droppedSinceSend = 0;
+      lastValidHumidity = 50;
+      consecutiveWaterings = 0;
+      faultUntilOffset = 0;
+    }
     initialized = true;
   }
+
+  if (bootId == 0)
+    bootId = esp_random();
+  if (bootId == 0)
+    bootId = 1;
+
+  // En deep sleep el estado RTC ya es el vigente y NVS se guarda antes de dormir;
+  // en un arranque por energía hay que persistir el estado inicial/restaurado.
+  if (restoring)
+    saveState();
 }
 
 void loop()
 {
-  int percentageHumidity = getPercentageHumidity();
-  Serial.printf("Lectura %d: humedad=%d\n", bufferCount + 1, percentageHumidity);
-  bool watered = percentageHumidity < DRY_THRESHOLD_PCT;
+  SensorSample sample = readSoilMoisture();
+  int humidity = sample.valid ? sample.humidity : lastValidHumidity;
+  if (sample.valid)
+    lastValidHumidity = sample.humidity;
+
+  // Si venció el bloqueo temporal, se libera antes de evaluar esta lectura.
+  if (faultUntilOffset != 0 && totalSeconds >= faultUntilOffset)
+    faultUntilOffset = 0;
+
+  bool fault = !sample.valid || faultUntilOffset != 0;
+  bool watered = false;
+
+  // Una lectura válida y húmeda demuestra que el sistema se recuperó: se
+  // limpian el bloqueo y el contador de riegos consecutivos.
+  if (sample.valid && humidity >= DRY_THRESHOLD_PCT)
+  {
+    consecutiveWaterings = 0;
+    faultUntilOffset = 0;
+    fault = false;
+  }
+
+  if (sample.valid && !fault && humidity < DRY_THRESHOLD_PCT)
+  {
+    if (consecutiveWaterings >= MAX_CONSECUTIVE_WATERINGS)
+    {
+      faultUntilOffset = totalSeconds + FAULT_COOLDOWN_S;
+      consecutiveWaterings = MAX_CONSECUTIVE_WATERINGS - 1;
+      fault = true;
+      Serial.println("Limite de riegos consecutivos — bloqueo temporal de 24 h");
+    }
+    else
+    {
+      Serial.println("Suelo seco — regando...");
+      digitalWrite(RELAY_PIN, HIGH); // Activa el riego
+      delay(WATERING_TIME_MS);
+      digitalWrite(RELAY_PIN, LOW); // Corta el riego
+      watered = true;
+      consecutiveWaterings++;
+      Serial.println("Riego completado. Esperando absorción...");
+    }
+  }
+
+  Serial.printf("Lectura %d: humedad=%d%%%s\n", bufferCount + 1, humidity,
+                fault ? " (FALLA)" : "");
 
   // Guardar lectura en buffer RTC
   if (bufferCount >= BATCH_SIZE)
@@ -259,17 +503,12 @@ void loop()
     Serial.println("Buffer lleno — se descarta la lectura más antigua");
     memmove(&buffer[0], &buffer[1], sizeof(Reading) * (BATCH_SIZE - 1));
     bufferCount = BATCH_SIZE - 1;
+    droppedSinceSend++;
   }
-  buffer[bufferCount++] = {percentageHumidity, watered, totalSeconds};
+  buffer[bufferCount++] = {humidity, watered, fault, totalSeconds, bootId};
 
   if (watered)
   {
-    Serial.println("Suelo seco — regando...");
-    digitalWrite(RELAY_PIN, HIGH); // Activa el riego
-    delay(WATERING_TIME_MS);
-    digitalWrite(RELAY_PIN, LOW); // Corta el riego
-    Serial.println("Riego completado. Esperando absorción...");
-
     // Enviar inmediatamente al regar (evento importante)
     sendBatch();
 
