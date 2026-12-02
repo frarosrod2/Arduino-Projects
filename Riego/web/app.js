@@ -14,8 +14,9 @@ const EVENTS_LIMIT = 20;
 // algo pasó con el equipo (batería, WiFi, etc.).
 const STALE_MS = 45 * 60000;
 
-// Igual que DRY_THRESHOLD_PCT en main.cpp: por debajo de esto el firmware riega.
-const DRY_THRESHOLD = 50;
+// Fallback para filas viejas sin dry_threshold. El firmware es la fuente de
+// verdad y manda el umbral en cada lectura.
+const DRY_THRESHOLD_FALLBACK = 50;
 
 const RANGES = {
   '24h': { ms: 24 * 3600e3 },
@@ -47,7 +48,7 @@ const fmtShort = new Intl.DateTimeFormat('es-ES', { day: '2-digit', month: '2-di
 const fmtTime = new Intl.DateTimeFormat('es-ES', { hour: '2-digit', minute: '2-digit' });
 
 function timestampOf(row) {
-  return row.recorded_at || row.created_at;
+  return row.effective_at || row.recorded_at || row.created_at;
 }
 
 function relative(ms) {
@@ -74,6 +75,7 @@ const el = {
   chartNote: document.getElementById('chart-note'),
   eventsBody: document.getElementById('events-body'),
   tz: document.getElementById('footer-tz'),
+  deviceInfo: document.getElementById('device-info'),
 };
 
 let db = null;
@@ -107,6 +109,24 @@ function initClient() {
 
 // ─── Consultas ────────────────────────────────────────────────────────────────
 
+const SELECT_COLUMNS =
+  'id,humidity,watered,effective_at,recorded_at,created_at,fault,dropped,dry_threshold,device_id,firmware';
+
+// Consulta una fila más allá del techo para saber si el rango quedó truncado.
+async function hasMoreReadings(since) {
+  let query = db
+    .from('readings')
+    .select('id')
+    .order('effective_at', { ascending: false })
+    .order('id', { ascending: false })
+    .range(MAX_ROWS, MAX_ROWS);
+  if (since) query = query.gte('effective_at', since);
+
+  const { data, error } = await query;
+  if (error) throw new Error(describeError(error));
+  return data.length > 0;
+}
+
 async function fetchReadings(range) {
   const rows = [];
   const since = range.ms ? new Date(Date.now() - range.ms).toISOString() : null;
@@ -115,17 +135,17 @@ async function fetchReadings(range) {
   // historia vieja, no las lecturas recientes.
   //
   // El desempate por id NO es decorativo: el firmware manda 4 lecturas en un solo
-  // INSERT, así que comparten el mismo created_at y el orden queda empatado. Con
+  // INSERT, así que comparten el mismo effective_at y el orden queda empatado. Con
   // empates Postgres no garantiza el mismo orden entre dos queries, y al paginar
   // con .range() eso duplica y omite filas. id es único: orden total, paginado sano.
   for (let from = 0; from < MAX_ROWS; from += PAGE_SIZE) {
     let query = db
       .from('readings')
-      .select('id,humidity,watered,recorded_at,created_at')
-      .order('created_at', { ascending: false })
+      .select(SELECT_COLUMNS)
+      .order('effective_at', { ascending: false })
       .order('id', { ascending: false })
       .range(from, from + PAGE_SIZE - 1);
-    if (since) query = query.gte('created_at', since);
+    if (since) query = query.gte('effective_at', since);
 
     const { data, error } = await query;
     if (error) throw new Error(describeError(error));
@@ -138,14 +158,21 @@ async function fetchReadings(range) {
   }
 
   rows.reverse();
-  return { rows, truncated: rows.length >= MAX_ROWS };
+  let truncated = true;
+  try {
+    truncated = await hasMoreReadings(since);
+  } catch {
+    // Si falla la consulta extra, mostramos el aviso conservador y no perdemos
+    // las filas que sí llegaron.
+  }
+  return { rows, truncated };
 }
 
 async function fetchLatest() {
   const { data, error } = await db
     .from('readings')
-    .select('id,humidity,watered,recorded_at,created_at')
-    .order('created_at', { ascending: false })
+    .select(SELECT_COLUMNS)
+    .order('effective_at', { ascending: false })
     .order('id', { ascending: false })
     .limit(1)
     .maybeSingle();
@@ -157,14 +184,28 @@ async function fetchLatest() {
 async function fetchWaterings() {
   const { data, error } = await db
     .from('readings')
-    .select('id,humidity,recorded_at,created_at')
+    .select('id,humidity,effective_at')
     .eq('watered', true)
-    .order('created_at', { ascending: false })
+    .order('effective_at', { ascending: false })
     .order('id', { ascending: false })
     .limit(EVENTS_LIMIT);
 
   if (error) throw new Error(describeError(error));
   return data;
+}
+
+// Conteo exacto del rango: no depende de MAX_ROWS ni de las filas traídas.
+async function fetchWateringsCount(range) {
+  const since = range.ms ? new Date(Date.now() - range.ms).toISOString() : null;
+  let query = db
+    .from('readings')
+    .select('id', { count: 'exact', head: true })
+    .eq('watered', true);
+  if (since) query = query.gte('effective_at', since);
+
+  const { count, error } = await query;
+  if (error) throw new Error(describeError(error));
+  return count ?? 0;
 }
 
 // ─── Render ───────────────────────────────────────────────────────────────────
@@ -191,29 +232,49 @@ function renderStats(latest) {
     el.last.className = 'value small';
     el.last.title = '';
     el.waterings.textContent = '—';
+    if (el.deviceInfo) {
+      el.deviceInfo.textContent = '';
+      el.deviceInfo.hidden = true;
+    }
     return { stale: false, when: null };
   }
 
   const when = new Date(timestampOf(latest)).getTime();
   const stale = Date.now() - when > STALE_MS;
+  const threshold = Number.isFinite(latest.dry_threshold) ? latest.dry_threshold : DRY_THRESHOLD_FALLBACK;
+  const fault = Boolean(latest.fault);
 
   el.humidity.textContent = `${latest.humidity}%`;
-  el.humidity.className = `value ${latest.humidity < DRY_THRESHOLD ? 'dry' : 'wet'}`;
-  el.humidityNote.textContent = latest.humidity < DRY_THRESHOLD ? 'por debajo del umbral' : 'sobre el umbral';
+  el.humidity.className = `value ${fault ? 'fault' : latest.humidity < threshold ? 'dry' : 'wet'}`;
+  el.humidityNote.textContent = fault
+    ? 'última lectura con falla de sensor'
+    : latest.humidity < threshold
+      ? `por debajo del umbral (${threshold}%)`
+      : `sobre el umbral (${threshold}%)`;
 
-  el.state.textContent = latest.watered ? 'Regó en la última medición' : 'Sin riego';
+  el.state.textContent = fault ? 'Falla de sensor' : latest.watered ? 'Regó en la última medición' : 'Sin riego';
   el.last.textContent = `${relative(when)}${stale ? ' ⚠' : ''}`;
   el.last.title = fmtFull.format(when);
   el.last.className = `value small${stale ? ' stale' : ''}`;
 
+  if (el.deviceInfo) {
+    el.deviceInfo.textContent = latest.device_id
+      ? `${latest.device_id}${latest.firmware ? ` · firmware ${latest.firmware}` : ''}`
+      : '';
+    el.deviceInfo.hidden = !latest.device_id;
+  }
+
   return { stale, when };
 }
 
-function renderChart(rows) {
+function renderChart(rows, thresholdPct) {
   // Un punto por lectura real. El promedio de un bucket fabrica valores que ninguna
   // medición tuvo: un riego a 0 % terminaba dibujado en 68 % porque el promedio de
   // esos 30 minutos incluía las lecturas mojadas posteriores al riego.
-  const points = rows
+  // Las filas con falla no son mediciones válidas: se excluyen de la serie.
+  const validRows = rows.filter((row) => !row.fault);
+  const faultCount = rows.length - validRows.length;
+  const points = validRows
     .map((row) => ({ x: new Date(timestampOf(row)).getTime(), y: row.humidity, watered: row.watered }))
     .sort((a, b) => a.x - b.x);
 
@@ -242,10 +303,17 @@ function renderChart(rows) {
             grid: { color: '#2e3945' },
             // Posiciones de tick en horas/días redondos dentro del rango visible.
             afterBuildTicks: (axis) => {
+              if (!Number.isFinite(axis.min) || !Number.isFinite(axis.max)) {
+                axis.ticks = [];
+                return;
+              }
               const step = tickStep(axis.max - axis.min);
               const start = Math.ceil(axis.min / step) * step;
               const ticks = [];
               for (let value = start; value <= axis.max; value += step) ticks.push({ value });
+              // Con un solo punto el rango es mínimo y el paso puede no dejar ticks.
+              if (ticks.length === 0) ticks.push({ value: axis.min });
+              if (ticks.length === 1 && axis.max !== ticks[0].value) ticks.push({ value: axis.max });
               axis.ticks = ticks;
             },
           },
@@ -272,7 +340,8 @@ function renderChart(rows) {
   const waterings = points.filter((point) => point.watered).map(({ x, y }) => ({ x, y }));
   const first = points.length ? points[0].x : null;
   const last = points.length ? points[points.length - 1].x : null;
-  const threshold = first === null ? [] : [{ x: first, y: DRY_THRESHOLD }, { x: last, y: DRY_THRESHOLD }];
+  const thresholdY = Number.isFinite(thresholdPct) ? thresholdPct : DRY_THRESHOLD_FALLBACK;
+  const thresholdLine = first === null ? [] : [{ x: first, y: thresholdY }, { x: last, y: thresholdY }];
 
   chart.data.datasets = points.length
     ? [
@@ -290,7 +359,7 @@ function renderChart(rows) {
         {
           label: 'Umbral de riego',
           type: 'line',
-          data: threshold,
+          data: thresholdLine,
           borderColor: '#d29922',
           borderDash: [5, 5],
           borderWidth: 1,
@@ -318,9 +387,12 @@ function renderChart(rows) {
   }
   chart.update();
 
+  const suffix = faultCount ? ` · ${faultCount} con falla (excluidas)` : '';
   el.chartNote.textContent = points.length
-    ? `${rows.length} lecturas · sin promediar`
-    : 'Sin lecturas en este rango.';
+    ? `${rows.length} lecturas${suffix} · sin promediar`
+    : faultCount
+      ? `Sin lecturas válidas: ${faultCount} con falla de sensor.`
+      : 'Sin lecturas en este rango.';
 }
 
 function renderEvents(waterings, message) {
@@ -362,57 +434,72 @@ async function load() {
   loading = true;
   el.refresh.disabled = true;
 
-  const range = RANGES[currentRange];
-  const problems = [];
+  try {
+    const range = RANGES[currentRange];
+    const problems = [];
 
-  // allSettled y no all: cada panel se dibuja con lo que haya llegado. Una consulta
-  // que falla no tiene que dejar el dashboard entero en blanco.
-  const [latestResult, readingsResult, wateringsResult] = await Promise.allSettled([
-    fetchLatest(),
-    fetchReadings(range),
-    fetchWaterings(),
-  ]);
+    // allSettled y no all: cada panel se dibuja con lo que haya llegado. Una consulta
+    // que falla no tiene que dejar el dashboard entero en blanco.
+    const [latestResult, readingsResult, wateringsResult, countResult] = await Promise.allSettled([
+      fetchLatest(),
+      fetchReadings(range),
+      fetchWaterings(),
+      fetchWateringsCount(range),
+    ]);
 
-  const unwrap = (result, label) => {
-    if (result.status === 'fulfilled') return result.value;
-    problems.push(`${label}: ${result.reason.message}`);
-    return null;
-  };
+    const unwrap = (result, label) => {
+      if (result.status === 'fulfilled') return result.value;
+      problems.push(`${label}: ${result.reason.message}`);
+      return null;
+    };
 
-  const readings = unwrap(readingsResult, 'lecturas');
-  const waterings = unwrap(wateringsResult, 'riegos');
-  const latest = unwrap(latestResult, 'última lectura') || (readings?.rows.at(-1) ?? null);
+    const readings = unwrap(readingsResult, 'lecturas');
+    const waterings = unwrap(wateringsResult, 'riegos');
+    const wateringCount = unwrap(countResult, 'conteo de riegos');
+    const latest = unwrap(latestResult, 'última lectura') || (readings?.rows.at(-1) ?? null);
+    const threshold = Number.isFinite(latest?.dry_threshold) ? latest.dry_threshold : DRY_THRESHOLD_FALLBACK;
 
-  const stats = renderStats(latest);
-  if (readings) {
-    renderChart(readings.rows);
-  } else {
-    el.chartNote.textContent = 'No se pudieron cargar las lecturas.';
+    const stats = renderStats(latest);
+    if (readings) {
+      renderChart(readings.rows, threshold);
+    } else {
+      el.chartNote.textContent = 'No se pudieron cargar las lecturas.';
+    }
+    renderEvents(waterings || [], waterings ? null : 'No se pudieron cargar los riegos.');
+    el.waterings.textContent = wateringCount == null ? '—' : `${wateringCount} en el rango`;
+
+    const dropped = Boolean(readings && readings.rows.some((row) => Number(row.dropped) > 0));
+    const fault = Boolean(latest && latest.fault);
+
+    if (problems.length) {
+      showNotice(problems.join('\n'), 'error');
+    } else if (!latest && !(readings && readings.rows.length)) {
+      showNotice(RLS_HINT, 'error');
+    } else if (readings && !readings.rows.length) {
+      showNotice('No hay lecturas en este rango. Probá con uno más amplio.', 'warn');
+    } else if (readings && readings.truncated) {
+      showNotice(`Se muestran solo las ${MAX_ROWS} lecturas más recientes del rango.`, 'warn');
+    } else if (fault) {
+      showNotice('La última lectura reporta una falla de sensor. Revisá el sensor y el cableado.', 'warn');
+    } else if (dropped) {
+      showNotice('El equipo descartó lecturas por falta de conexión. Revisá WiFi y cobertura.', 'warn');
+    } else if (stats.stale) {
+      showNotice(
+        `La última lectura llegó ${relative(stats.when)}. El equipo manda un lote cada ~20 min, ` +
+          'así que probablemente esté sin batería, sin WiFi o dormido.',
+        'warn'
+      );
+    } else {
+      showNotice('');
+    }
+
+    el.updated.textContent = `actualizado ${fmtTime.format(Date.now())}`;
+  } catch (error) {
+    showNotice(error.message || String(error), 'error');
+  } finally {
+    loading = false;
+    el.refresh.disabled = false;
   }
-  renderEvents(waterings || [], waterings ? null : 'No se pudieron cargar los riegos.');
-  el.waterings.textContent = readings ? `${readings.rows.filter((row) => row.watered).length} en el rango` : '—';
-
-  if (problems.length) {
-    showNotice(problems.join('\n'), 'error');
-  } else if (!latest && !(readings && readings.rows.length)) {
-    showNotice(RLS_HINT, 'error');
-  } else if (readings && !readings.rows.length) {
-    showNotice('No hay lecturas en este rango. Probá con uno más amplio.', 'warn');
-  } else if (readings && readings.truncated) {
-    showNotice(`Se muestran solo las ${MAX_ROWS} lecturas más recientes del rango.`, 'warn');
-  } else if (stats.stale) {
-    showNotice(
-      `La última lectura llegó ${relative(stats.when)}. El equipo manda un lote cada ~20 min, ` +
-        'así que probablemente esté sin batería, sin WiFi o dormido.',
-      'warn'
-    );
-  } else {
-    showNotice('');
-  }
-
-  loading = false;
-  el.refresh.disabled = false;
-  el.updated.textContent = `actualizado ${fmtTime.format(Date.now())}`;
 }
 
 function buildRangeButtons() {
@@ -443,17 +530,17 @@ function boot() {
     load();
   };
 
-  setInterval(reload, REFRESH_MS);
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && Date.now() - lastLoad > REFRESH_MS) reload();
-  });
-
   try {
     db = initClient();
   } catch (error) {
     showNotice(error.message, 'error');
     return;
   }
+
+  setInterval(reload, REFRESH_MS);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && Date.now() - lastLoad > REFRESH_MS) reload();
+  });
 
   load();
 }

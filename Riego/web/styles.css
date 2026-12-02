@@ -129,6 +129,10 @@ button[aria-pressed="true"] {
   color: var(--danger);
 }
 
+.value.fault {
+  color: var(--danger);
+}
+
 section {
   margin-bottom: 28px;
 }
